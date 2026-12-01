@@ -20,3 +20,9 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 }
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.1' // Provides Theme.AppCompat.NoActionBar
+    implementation 'androidx.core:core-ktx:1.13.1' // Safe with compileSdk 34; remove if pure Java
+    implementation 'com.google.android.material:material:1.12.0' // Safe with compileSdk 34
+}
