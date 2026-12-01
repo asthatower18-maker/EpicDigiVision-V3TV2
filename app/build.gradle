@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace 'com.example.epicdigivision' // Keep your existing package namespace
+    namespace 'com.epic.digivision'
     compileSdk 34
 
     defaultConfig {
-        applicationId "com.example.epicdigivision" // Keep your existing applicationId
+        applicationId "com.epic.digivision"
         minSdk 24
         targetSdk 34
         versionCode 1
@@ -19,10 +19,14 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
 }
 
 dependencies {
-    implementation 'androidx.appcompat:appcompat:1.7.1' // Provides Theme.AppCompat.NoActionBar
-    implementation 'androidx.core:core-ktx:1.13.1' // Safe with compileSdk 34; remove if pure Java
-    implementation 'com.google.android.material:material:1.12.0' // Safe with compileSdk 34
+    implementation 'androidx.appcompat:appcompat:1.7.1'
+    implementation 'androidx.core:core-ktx:1.13.1'
+    implementation 'com.google.android.material:material:1.12.0'
 }
