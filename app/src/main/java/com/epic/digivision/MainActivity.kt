@@ -28,6 +28,11 @@ import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        private const val PREFS_NAME = "digivision_android_prefs"
+        private const val KEY_TREE_URI = "saved_folder_tree_uri"
+    }
+
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var isExitDialogShowing = false
@@ -62,22 +67,59 @@ class MainActivity : AppCompatActivity() {
         registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri: Uri? ->
             if (treeUri == null) return@registerForActivityResult
 
-            Thread {
-                val rootDoc = DocumentFile.fromTreeUri(this, treeUri)
-                val filesArray = JSONArray()
-                if (rootDoc != null) {
-                    collectFilesRecursively(rootDoc, "", filesArray)
-                }
-                val jsonPayload = filesArray.toString()
-
-                runOnUiThread {
-                    webView.evaluateJavascript(
-                        "window.onAndroidFolderSelected && window.onAndroidFolderSelected($jsonPayload)",
-                        null
+            val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            try {
+                contentResolver.takePersistableUriPermission(treeUri, takeFlags)
+            } catch (_: SecurityException) {
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        treeUri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
                     )
+                } catch (_: Exception) {
                 }
-            }.start()
+            }
+
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_TREE_URI, treeUri.toString())
+                .apply()
+
+            loadFolderTreeToWebView(treeUri, isRefresh = false)
         }
+
+    private fun getSavedTreeUri(): Uri? {
+        val raw = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_TREE_URI, null) ?: return null
+        return try {
+            Uri.parse(raw)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun loadFolderTreeToWebView(treeUri: Uri, isRefresh: Boolean) {
+        Thread {
+            val rootDoc = DocumentFile.fromTreeUri(this, treeUri)
+            val folderName = rootDoc?.name ?: "Android Folder"
+            val filesArray = JSONArray()
+            if (rootDoc != null) {
+                collectFilesRecursively(rootDoc, "", filesArray)
+            }
+            val jsonPayload = filesArray.toString()
+            val safeName = JSONObject.quote(folderName)
+            val jsCallback = if (isRefresh) {
+                "window.onAndroidFolderRefreshed && window.onAndroidFolderRefreshed($jsonPayload, $safeName)"
+            } else {
+                "window.onAndroidFolderSelected && window.onAndroidFolderSelected($jsonPayload, $safeName)"
+            }
+
+            runOnUiThread {
+                webView.evaluateJavascript(jsCallback, null)
+            }
+        }.start()
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -192,6 +234,15 @@ class MainActivity : AppCompatActivity() {
             if (entry.isDirectory) {
                 collectFilesRecursively(entry, relativePath, outArray)
             } else if (entry.isFile) {
+                val lower = entryName.lowercase()
+                if (!lower.endsWith(".plt") &&
+                    !lower.endsWith(".hpgl") &&
+                    !lower.endsWith(".hpg") &&
+                    !lower.endsWith(".zip")
+                ) {
+                    return@forEach
+                }
+
                 val bytes = try {
                     contentResolver.openInputStream(entry.uri)?.use { it.readBytes() }
                 } catch (_: Exception) {
@@ -214,7 +265,8 @@ class MainActivity : AppCompatActivity() {
         fun openFolder() {
             runOnUiThread {
                 try {
-                    folderPickerLauncher.launch(null)
+                    val initialUri = getSavedTreeUri()
+                    folderPickerLauncher.launch(initialUri)
                 } catch (_: Exception) {
                     webView.evaluateJavascript(
                         "window.onAndroidFolderError && window.onAndroidFolderError('Folder picker is not available on this device.')",
@@ -223,6 +275,28 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+
+        @JavascriptInterface
+        fun refreshFolder() {
+            runOnUiThread {
+                val savedUri = getSavedTreeUri()
+                if (savedUri != null) {
+                    loadFolderTreeToWebView(savedUri, isRefresh = true)
+                } else {
+                    try {
+                        folderPickerLauncher.launch(null)
+                    } catch (_: Exception) {
+                        webView.evaluateJavascript(
+                            "window.onAndroidFolderError && window.onAndroidFolderError('No folder saved to refresh.')",
+                            null
+                        )
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun hasSavedFolder(): Boolean = getSavedTreeUri() != null
 
         @JavascriptInterface
         fun hasFolderPicker(): Boolean = true
@@ -284,7 +358,7 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+    override fun onKeyDown(keyCode: KeyEvent?, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             handleBackOrCloseRequest()
             return true
