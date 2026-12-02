@@ -8,9 +8,11 @@ import android.net.Uri
 import android.os.Bundle
 import android.print.PrintAttributes
 import android.print.PrintManager
+import android.util.Base64
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
+import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
@@ -20,6 +22,9 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.documentfile.provider.DocumentFile
+import org.json.JSONArray
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
@@ -53,6 +58,27 @@ class MainActivity : AppCompatActivity() {
             callback.onReceiveValue(if (uris.isNotEmpty()) uris.toTypedArray() else null)
         }
 
+    private val folderPickerLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri: Uri? ->
+            if (treeUri == null) return@registerForActivityResult
+
+            Thread {
+                val rootDoc = DocumentFile.fromTreeUri(this, treeUri)
+                val filesArray = JSONArray()
+                if (rootDoc != null) {
+                    collectFilesRecursively(rootDoc, "", filesArray)
+                }
+                val jsonPayload = filesArray.toString()
+
+                runOnUiThread {
+                    webView.evaluateJavascript(
+                        "window.onAndroidFolderSelected && window.onAndroidFolderSelected($jsonPayload)",
+                        null
+                    )
+                }
+            }.start()
+        }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -81,6 +107,8 @@ class MainActivity : AppCompatActivity() {
             displayZoomControls = false
             cacheMode = WebSettings.LOAD_DEFAULT
         }
+
+        webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
 
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -150,6 +178,54 @@ class MainActivity : AppCompatActivity() {
 
         webView.loadUrl("file:///android_asset/index.html")
         webView.requestFocus()
+    }
+
+    private fun collectFilesRecursively(
+        directory: DocumentFile,
+        currentPath: String,
+        outArray: JSONArray
+    ) {
+        directory.listFiles().forEach { entry ->
+            val entryName = entry.name ?: return@forEach
+            val relativePath = if (currentPath.isEmpty()) entryName else "$currentPath/$entryName"
+
+            if (entry.isDirectory) {
+                collectFilesRecursively(entry, relativePath, outArray)
+            } else if (entry.isFile) {
+                val bytes = try {
+                    contentResolver.openInputStream(entry.uri)?.use { it.readBytes() }
+                } catch (_: Exception) {
+                    null
+                }
+                if (bytes != null) {
+                    val fileObj = JSONObject().apply {
+                        put("name", entryName)
+                        put("relativePath", relativePath)
+                        put("data", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                    }
+                    outArray.put(fileObj)
+                }
+            }
+        }
+    }
+
+    inner class AndroidBridge {
+        @JavascriptInterface
+        fun openFolder() {
+            runOnUiThread {
+                try {
+                    folderPickerLauncher.launch(null)
+                } catch (_: Exception) {
+                    webView.evaluateJavascript(
+                        "window.onAndroidFolderError && window.onAndroidFolderError('Folder picker is not available on this device.')",
+                        null
+                    )
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun hasFolderPicker(): Boolean = true
     }
 
     private fun createWebPrintJob(view: WebView) {
