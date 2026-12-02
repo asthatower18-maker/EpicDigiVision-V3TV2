@@ -1,13 +1,18 @@
 package com.epic.digivision
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.print.PrintAttributes
 import android.print.PrintManager
+import android.provider.Settings
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
@@ -21,21 +26,27 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val PREFS_NAME = "digivision_android_prefs"
         private const val KEY_TREE_URI = "saved_folder_tree_uri"
+        private const val KEY_LOCAL_FOLDER = "saved_local_folder_path"
+        private const val REQ_READ_STORAGE = 2001
     }
 
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var isExitDialogShowing = false
     private var pendingPrintRequest = false
+    private var pendingBrowserMode: String? = null // "folder" or "files"
 
     private val filePickerLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -83,6 +94,7 @@ class MainActivity : AppCompatActivity() {
             getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_TREE_URI, treeUri.toString())
+                .remove(KEY_LOCAL_FOLDER)
                 .apply()
 
             loadFolderTreeToWebView(treeUri, isRefresh = false)
@@ -95,6 +107,347 @@ class MainActivity : AppCompatActivity() {
             Uri.parse(raw)
         } catch (_: Exception) {
             null
+        }
+    }
+
+    private fun getSavedLocalFolder(): File? {
+        val path = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LOCAL_FOLDER, null) ?: return null
+        val dir = File(path)
+        return if (dir.exists() && dir.isDirectory) dir else null
+    }
+
+    private fun saveLocalFolder(dir: File) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LOCAL_FOLDER, dir.absolutePath)
+            .remove(KEY_TREE_URI)
+            .apply()
+    }
+
+    private fun isSupportedPatternFile(name: String): Boolean {
+        val lower = name.lowercase()
+        return lower.endsWith(".plt") ||
+            lower.endsWith(".hpgl") ||
+            lower.endsWith(".hpg") ||
+            lower.endsWith(".zip")
+    }
+
+    private fun hasStorageReadPermission(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (Environment.isExternalStorageManager()) return true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // Android 13+ TV/devices may still allow /storage or external dirs or need READ_EXTERNAL_STORAGE / MANAGE_EXTERNAL_STORAGE
+            val hasRead = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+            return hasRead || canReadAnyStorageRoot()
+        }
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun canReadAnyStorageRoot(): Boolean {
+        val roots = getCandidateStorageRoots()
+        return roots.any { it.exists() && it.canRead() && (it.listFiles()?.isNotEmpty() == true) }
+    }
+
+    private fun requestStoragePermissionForBrowser(mode: String) {
+        pendingBrowserMode = mode
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+            try {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+                startActivity(intent)
+                return
+            } catch (_: Exception) {
+            }
+        }
+        ActivityCompat.requestPermissions(
+            this,
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE),
+            REQ_READ_STORAGE
+        )
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val mode = pendingBrowserMode
+        if (mode != null) {
+            pendingBrowserMode = null
+            showNativeStorageBrowser(getInitialBrowserDirectory(), mode)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_READ_STORAGE) {
+            val mode = pendingBrowserMode
+            pendingBrowserMode = null
+            if (mode != null) {
+                showNativeStorageBrowser(getInitialBrowserDirectory(), mode)
+            }
+        }
+    }
+
+    private fun getCandidateStorageRoots(): List<File> {
+        val roots = mutableListOf<File>()
+
+        Environment.getExternalStorageDirectory()?.let {
+            if (it.exists()) roots.add(it)
+        }
+
+        val storageMount = File("/storage")
+        if (storageMount.exists() && storageMount.isDirectory) {
+            storageMount.listFiles()?.forEach { child ->
+                if (child.isDirectory &&
+                    child.name != "emulated" &&
+                    child.name != "self"
+                ) {
+                    roots.add(child)
+                }
+            }
+        }
+
+        getExternalFilesDirs(null)?.filterNotNull()?.forEach { appDir ->
+            // Include app-specific external dir as a guaranteed readable fallback
+            if (appDir.exists()) roots.add(appDir)
+            // Also try walking up to volume root if readable (e.g., /storage/XXXX-XXXX/Android/data/...)
+            var cur: File? = appDir
+            var steps = 0
+            while (cur != null && steps < 4) {
+                if (cur.absolutePath == "/storage" || cur.absolutePath == "/storage/emulated/0") {
+                    roots.add(cur)
+                    break
+                }
+                if (cur.parentFile?.absolutePath == "/storage" && cur.name != "emulated" && cur.name != "self") {
+                    roots.add(cur)
+                    break
+                }
+                cur = cur.parentFile
+                steps++
+            }
+        }
+
+        return roots.distinctBy { it.absolutePath }
+    }
+
+    private fun getInitialBrowserDirectory(): File {
+        getSavedLocalFolder()?.let { return it }
+        val primary = Environment.getExternalStorageDirectory()
+        if (primary != null && primary.exists() && primary.canRead()) {
+            return primary
+        }
+        return getCandidateStorageRoots().firstOrNull() ?: File("/storage/emulated/0")
+    }
+
+    private fun openOrFallbackFolderPicker() {
+        val treeIntent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+        val hasSystemTreePicker = treeIntent.resolveActivity(packageManager) != null
+        if (hasSystemTreePicker) {
+            try {
+                folderPickerLauncher.launch(getSavedTreeUri())
+                return
+            } catch (_: Exception) {
+            }
+        }
+        if (!hasStorageReadPermission()) {
+            requestStoragePermissionForBrowser("folder")
+        } else {
+            showNativeStorageBrowser(getInitialBrowserDirectory(), "folder")
+        }
+    }
+
+    private fun openOrFallbackFilePicker() {
+        val docIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        val hasSystemFilePicker = docIntent.resolveActivity(packageManager) != null
+        if (hasSystemFilePicker) {
+            try {
+                filePickerLauncher.launch(Intent.createChooser(docIntent, "Select PLT / HPGL / ZIP Files"))
+                return
+            } catch (_: Exception) {
+            }
+        }
+        if (!hasStorageReadPermission()) {
+            requestStoragePermissionForBrowser("files")
+        } else {
+            showNativeStorageBrowser(getInitialBrowserDirectory(), "files")
+        }
+    }
+
+    private fun showNativeStorageBrowser(currentDir: File, mode: String) {
+        if (isFinishing) return
+
+        val entries = mutableListOf<Pair<String, File?>>()
+        val roots = getCandidateStorageRoots()
+        if (roots.size > 1) {
+            entries.add("💾 Switch Storage / USB Drive..." to null)
+        }
+
+        val parent = currentDir.parentFile
+        if (parent != null && currentDir.absolutePath != "/" && currentDir.absolutePath != "/storage") {
+            entries.add("⬆️ .. (${parent.name.ifEmpty { parent.absolutePath }})" to parent)
+        }
+
+        val children = currentDir.listFiles()?.sortedWith(
+            compareBy<File>({ !it.isDirectory }, { it.name.lowercase() })
+        ) ?: emptyList()
+
+        for (child in children) {
+            if (child.name.startsWith(".")) continue
+            if (child.isDirectory) {
+                entries.add("📁 ${child.name}" to child)
+            } else if (isSupportedPatternFile(child.name)) {
+                val icon = if (child.name.lowercase().endsWith(".zip")) "🗜️" else "📐"
+                entries.add("$icon ${child.name}" to child)
+            }
+        }
+
+        if (entries.isEmpty()) {
+            entries.add("⚙️ Grant All Files Access (if empty/restricted)" to File("__GRANT_ACCESS__"))
+        }
+
+        val labels = entries.map { it.first }.toTypedArray()
+
+        val dialogBuilder = AlertDialog.Builder(this)
+            .setTitle(
+                if (mode == "folder") "Select Folder: ${currentDir.absolutePath}"
+                else "Select File: ${currentDir.absolutePath}"
+            )
+            .setItems(labels) { dialog, which ->
+                val target = entries[which].second
+                dialog.dismiss()
+                if (target == null) {
+                    showStorageRootChooser(mode)
+                    return@setItems
+                }
+                if (target.path == "__GRANT_ACCESS__") {
+                    requestStoragePermissionForBrowser(mode)
+                    return@setItems
+                }
+                if (target.isDirectory) {
+                    showNativeStorageBrowser(target, mode)
+                } else {
+                    if (mode == "files") {
+                        val cb = filePathCallback
+                        filePathCallback = null
+                        cb?.onReceiveValue(arrayOf(Uri.fromFile(target)))
+                    } else {
+                        val parentDir = target.parentFile ?: currentDir
+                        saveLocalFolder(parentDir)
+                        loadLocalFolderToWebView(parentDir, isRefresh = false)
+                    }
+                    hideSystemBars()
+                }
+            }
+            .setNegativeButton("Cancel") { dialog, _ ->
+                if (mode == "files") {
+                    filePathCallback?.onReceiveValue(null)
+                    filePathCallback = null
+                }
+                dialog.dismiss()
+                hideSystemBars()
+            }
+            .setOnCancelListener {
+                if (mode == "files") {
+                    filePathCallback?.onReceiveValue(null)
+                    filePathCallback = null
+                }
+                hideSystemBars()
+            }
+
+        if (mode == "folder") {
+            dialogBuilder.setPositiveButton("Use This Folder") { dialog, _ ->
+                dialog.dismiss()
+                saveLocalFolder(currentDir)
+                loadLocalFolderToWebView(currentDir, isRefresh = false)
+                hideSystemBars()
+            }
+        }
+
+        dialogBuilder.show()
+    }
+
+    private fun showStorageRootChooser(mode: String) {
+        val roots = getCandidateStorageRoots()
+        val labels = roots.map { root ->
+            when {
+                root.absolutePath == "/storage/emulated/0" -> "📱 Internal Storage (${root.absolutePath})"
+                root.absolutePath.contains("/Android/data/") -> "📂 App Folder (${root.absolutePath})"
+                else -> "🔌 External / USB (${root.name}: ${root.absolutePath})"
+            }
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Select Storage Location")
+            .setItems(labels) { dialog, which ->
+                dialog.dismiss()
+                showNativeStorageBrowser(roots[which], mode)
+            }
+            .setNegativeButton("Cancel") { dialog, _ ->
+                if (mode == "files") {
+                    filePathCallback?.onReceiveValue(null)
+                    filePathCallback = null
+                }
+                dialog.dismiss()
+                hideSystemBars()
+            }
+            .show()
+    }
+
+    private fun loadLocalFolderToWebView(folder: File, isRefresh: Boolean) {
+        Thread {
+            val folderName = folder.name.ifEmpty { folder.absolutePath }
+            val filesArray = JSONArray()
+            collectLocalFilesRecursively(folder, "", filesArray)
+            val jsonPayload = filesArray.toString()
+            val safeName = JSONObject.quote(folderName)
+            val jsCallback = if (isRefresh) {
+                "window.onAndroidFolderRefreshed && window.onAndroidFolderRefreshed($jsonPayload, $safeName)"
+            } else {
+                "window.onAndroidFolderSelected && window.onAndroidFolderSelected($jsonPayload, $safeName)"
+            }
+            runOnUiThread {
+                webView.evaluateJavascript(jsCallback, null)
+            }
+        }.start()
+    }
+
+    private fun collectLocalFilesRecursively(
+        directory: File,
+        currentPath: String,
+        outArray: JSONArray
+    ) {
+        val children = directory.listFiles() ?: return
+        for (child in children) {
+            val childName = child.name
+            if (childName.startsWith(".")) continue
+            val relPath = if (currentPath.isEmpty()) childName else "$currentPath/$childName"
+
+            if (child.isDirectory) {
+                collectLocalFilesRecursively(child, relPath, outArray)
+            } else if (child.isFile && isSupportedPatternFile(childName)) {
+                val obj = JSONObject().apply {
+                    put("name", childName)
+                    put("relativePath", relPath)
+                    put("uri", Uri.fromFile(child).toString())
+                }
+                outArray.put(obj)
+            }
         }
     }
 
@@ -172,20 +525,8 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 this@MainActivity.filePathCallback?.onReceiveValue(null)
                 this@MainActivity.filePathCallback = filePathCallback
-
-                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "*/*"
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                }
-
-                return try {
-                    filePickerLauncher.launch(Intent.createChooser(intent, "Select PLT / HPGL / ZIP Files"))
-                    true
-                } catch (e: Exception) {
-                    this@MainActivity.filePathCallback = null
-                    false
-                }
+                openOrFallbackFilePicker()
+                return true
             }
 
             override fun onJsAlert(
@@ -235,16 +576,7 @@ class MainActivity : AppCompatActivity() {
 
             if (entry.isDirectory) {
                 collectFileMetadataRecursively(entry, relativePath, outArray)
-            } else if (entry.isFile) {
-                val lower = entryName.lowercase()
-                if (!lower.endsWith(".plt") &&
-                    !lower.endsWith(".hpgl") &&
-                    !lower.endsWith(".hpg") &&
-                    !lower.endsWith(".zip")
-                ) {
-                    return@forEach
-                }
-
+            } else if (entry.isFile && isSupportedPatternFile(entryName)) {
                 val fileObj = JSONObject().apply {
                     put("name", entryName)
                     put("relativePath", relativePath)
@@ -259,33 +591,31 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun openFolder() {
             runOnUiThread {
-                try {
-                    val initialUri = getSavedTreeUri()
-                    folderPickerLauncher.launch(initialUri)
-                } catch (_: Exception) {
-                    webView.evaluateJavascript(
-                        "window.onAndroidFolderError && window.onAndroidFolderError('Folder picker is not available on this device.')",
-                        null
-                    )
-                }
+                openOrFallbackFolderPicker()
             }
         }
 
         @JavascriptInterface
         fun refreshFolder() {
             runOnUiThread {
+                val savedLocal = getSavedLocalFolder()
+                if (savedLocal != null) {
+                    loadLocalFolderToWebView(savedLocal, isRefresh = true)
+                    return@runOnUiThread
+                }
+
                 val savedUri = getSavedTreeUri()
                 if (savedUri != null) {
                     loadFolderTreeToWebView(savedUri, isRefresh = true)
+                    return@runOnUiThread
+                }
+
+                // If no folder was saved yet, scan initial storage root so #explorerPanel gets populated
+                val initialDir = getInitialBrowserDirectory()
+                if (initialDir.exists() && initialDir.canRead()) {
+                    loadLocalFolderToWebView(initialDir, isRefresh = true)
                 } else {
-                    try {
-                        folderPickerLauncher.launch(null)
-                    } catch (_: Exception) {
-                        webView.evaluateJavascript(
-                            "window.onAndroidFolderError && window.onAndroidFolderError('No folder saved to refresh.')",
-                            null
-                        )
-                    }
+                    openOrFallbackFolderPicker()
                 }
             }
         }
@@ -294,16 +624,20 @@ class MainActivity : AppCompatActivity() {
         fun readFileText(uriString: String): String {
             return try {
                 val uri = Uri.parse(uriString)
-                contentResolver.openInputStream(uri)?.use { stream ->
-                    stream.bufferedReader().use { it.readText() }
-                } ?: ""
+                if (uri.scheme == "file" && uri.path != null) {
+                    File(uri.path!!).readText()
+                } else {
+                    contentResolver.openInputStream(uri)?.use { stream ->
+                        stream.bufferedReader().use { it.readText() }
+                    } ?: ""
+                }
             } catch (_: Exception) {
                 ""
             }
         }
 
         @JavascriptInterface
-        fun hasSavedFolder(): Boolean = getSavedTreeUri() != null
+        fun hasSavedFolder(): Boolean = getSavedLocalFolder() != null || getSavedTreeUri() != null
 
         @JavascriptInterface
         fun hasFolderPicker(): Boolean = true
