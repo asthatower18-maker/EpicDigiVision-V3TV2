@@ -3,9 +3,11 @@ package com.epic.digivision
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -41,6 +43,13 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_LOCAL_FOLDER = "saved_local_folder_path"
         private const val REQ_READ_STORAGE = 2001
     }
+
+    private data class ExplorerChoice(
+        val label: String,
+        val component: ComponentName?,
+        val isBuiltInLocal: Boolean = false,
+        val isSystemChooser: Boolean = false
+    )
 
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
@@ -133,12 +142,194 @@ class MainActivity : AppCompatActivity() {
             lower.endsWith(".zip")
     }
 
+    /**
+     * Queries installed apps that can open documents/files or folders (including Google Drive
+     * and preinstalled/third-party explorers) and shows a popup chooser.
+     */
+    private fun showExplorerPopupChooser(mode: String) {
+        if (isFinishing) return
+
+        val probeIntent = if (mode == "folder") {
+            Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+        } else {
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+        }
+
+        val resolveFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PackageManager.MATCH_DEFAULT_ONLY
+        } else {
+            0
+        }
+
+        val resolvedList: List<ResolveInfo> = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.queryIntentActivities(
+                    probeIntent,
+                    PackageManager.ResolveInfoFlags.of(resolveFlags.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.queryIntentActivities(probeIntent, resolveFlags)
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val choices = mutableListOf<ExplorerChoice>()
+        val seenPackages = mutableSetOf<String>()
+
+        for (info in resolvedList) {
+            val actInfo = info.activityInfo ?: continue
+            if (actInfo.packageName == packageName) continue
+            if (!seenPackages.add(actInfo.packageName)) continue
+
+            val appLabel = try {
+                info.loadLabel(packageManager)?.toString()?.trim().orEmpty()
+            } catch (_: Exception) {
+                ""
+            }.ifEmpty { actInfo.packageName }
+
+            val comp = ComponentName(actInfo.packageName, actInfo.name)
+            val prefix = if (actInfo.packageName.contains("drive", ignoreCase = true) ||
+                appLabel.contains("drive", ignoreCase = true)
+            ) {
+                "☁️ "
+            } else {
+                "📂 "
+            }
+
+            choices.add(
+                ExplorerChoice(
+                    label = "$prefix$appLabel",
+                    component = comp
+                )
+            )
+        }
+
+        // Always include built-in local/USB explorer option
+        choices.add(
+            ExplorerChoice(
+                label = "📐 Built-in DigiVision Local / USB Browser",
+                component = null,
+                isBuiltInLocal = true
+            )
+        )
+
+        // Include standard Android chooser if external handlers exist
+        if (resolvedList.isNotEmpty()) {
+            choices.add(
+                ExplorerChoice(
+                    label = "🔀 System Chooser (All Matching Apps)",
+                    component = null,
+                    isSystemChooser = true
+                )
+            )
+        }
+
+        val labels = choices.map { it.label }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle(
+                if (mode == "folder") "Choose Folder Explorer / App"
+                else "Choose File Explorer / Drive App"
+            )
+            .setItems(labels) { dialog, which ->
+                dialog.dismiss()
+                val chosen = choices[which]
+
+                if (chosen.isBuiltInLocal) {
+                    openBuiltInLocalBrowser(mode)
+                    return@setItems
+                }
+
+                if (chosen.isSystemChooser) {
+                    launchIntentWithMode(probeIntent, mode, useChooser = true)
+                    return@setItems
+                }
+
+                if (chosen.component != null) {
+                    val targetedIntent = Intent(probeIntent).apply {
+                        component = chosen.component
+                    }
+                    launchIntentWithMode(targetedIntent, mode, useChooser = false)
+                }
+            }
+            .setNegativeButton("Cancel") { dialog, _ ->
+                if (mode == "files") {
+                    filePathCallback?.onReceiveValue(null)
+                    filePathCallback = null
+                }
+                dialog.dismiss()
+                hideSystemBars()
+            }
+            .setOnCancelListener {
+                if (mode == "files") {
+                    filePathCallback?.onReceiveValue(null)
+                    filePathCallback = null
+                }
+                hideSystemBars()
+            }
+            .show()
+    }
+
+    private fun launchIntentWithMode(baseIntent: Intent, mode: String, useChooser: Boolean) {
+        try {
+            if (mode == "folder") {
+                val launchIntent = if (useChooser) {
+                    Intent.createChooser(baseIntent, "Select Folder")
+                } else {
+                    baseIntent
+                }
+                startActivityForResultOrTree(launchIntent)
+            } else {
+                val launchIntent = if (useChooser) {
+                    Intent.createChooser(baseIntent, "Select PLT / HPGL / ZIP Files")
+                } else {
+                    baseIntent
+                }
+                filePickerLauncher.launch(launchIntent)
+            }
+        } catch (_: Exception) {
+            openBuiltInLocalBrowser(mode)
+        }
+    }
+
+    private fun startActivityForResultOrTree(intent: Intent) {
+        if (intent.action == Intent.ACTION_OPEN_DOCUMENT_TREE) {
+            folderPickerLauncher.launch(getSavedTreeUri())
+        } else {
+            // When wrapped in ACTION_CHOOSER, forward the underlying tree intent to folderPickerLauncher
+            val extraIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_INTENT) as? Intent
+            }
+            if (extraIntent?.action == Intent.ACTION_OPEN_DOCUMENT_TREE) {
+                folderPickerLauncher.launch(getSavedTreeUri())
+            } else {
+                filePickerLauncher.launch(intent)
+            }
+        }
+    }
+
+    private fun openBuiltInLocalBrowser(mode: String) {
+        if (!hasStorageReadPermission()) {
+            requestStoragePermissionForBrowser(mode)
+        } else {
+            showNativeStorageBrowser(getInitialBrowserDirectory(), mode)
+        }
+    }
+
     private fun hasStorageReadPermission(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (Environment.isExternalStorageManager()) return true
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            // Android 13+ TV/devices may still allow /storage or external dirs or need READ_EXTERNAL_STORAGE / MANAGE_EXTERNAL_STORAGE
             val hasRead = ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.READ_EXTERNAL_STORAGE
@@ -220,9 +411,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         getExternalFilesDirs(null)?.filterNotNull()?.forEach { appDir ->
-            // Include app-specific external dir as a guaranteed readable fallback
             if (appDir.exists()) roots.add(appDir)
-            // Also try walking up to volume root if readable (e.g., /storage/XXXX-XXXX/Android/data/...)
             var cur: File? = appDir
             var steps = 0
             while (cur != null && steps < 4) {
@@ -249,44 +438,6 @@ class MainActivity : AppCompatActivity() {
             return primary
         }
         return getCandidateStorageRoots().firstOrNull() ?: File("/storage/emulated/0")
-    }
-
-    private fun openOrFallbackFolderPicker() {
-        val treeIntent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
-        val hasSystemTreePicker = treeIntent.resolveActivity(packageManager) != null
-        if (hasSystemTreePicker) {
-            try {
-                folderPickerLauncher.launch(getSavedTreeUri())
-                return
-            } catch (_: Exception) {
-            }
-        }
-        if (!hasStorageReadPermission()) {
-            requestStoragePermissionForBrowser("folder")
-        } else {
-            showNativeStorageBrowser(getInitialBrowserDirectory(), "folder")
-        }
-    }
-
-    private fun openOrFallbackFilePicker() {
-        val docIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-        }
-        val hasSystemFilePicker = docIntent.resolveActivity(packageManager) != null
-        if (hasSystemFilePicker) {
-            try {
-                filePickerLauncher.launch(Intent.createChooser(docIntent, "Select PLT / HPGL / ZIP Files"))
-                return
-            } catch (_: Exception) {
-            }
-        }
-        if (!hasStorageReadPermission()) {
-            requestStoragePermissionForBrowser("files")
-        } else {
-            showNativeStorageBrowser(getInitialBrowserDirectory(), "files")
-        }
     }
 
     private fun showNativeStorageBrowser(currentDir: File, mode: String) {
@@ -525,7 +676,7 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 this@MainActivity.filePathCallback?.onReceiveValue(null)
                 this@MainActivity.filePathCallback = filePathCallback
-                openOrFallbackFilePicker()
+                showExplorerPopupChooser("files")
                 return true
             }
 
@@ -591,7 +742,14 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun openFolder() {
             runOnUiThread {
-                openOrFallbackFolderPicker()
+                showExplorerPopupChooser("folder")
+            }
+        }
+
+        @JavascriptInterface
+        fun showExplorerChooser(mode: String = "files") {
+            runOnUiThread {
+                showExplorerPopupChooser(if (mode == "folder") "folder" else "files")
             }
         }
 
@@ -610,12 +768,11 @@ class MainActivity : AppCompatActivity() {
                     return@runOnUiThread
                 }
 
-                // If no folder was saved yet, scan initial storage root so #explorerPanel gets populated
                 val initialDir = getInitialBrowserDirectory()
                 if (initialDir.exists() && initialDir.canRead()) {
                     loadLocalFolderToWebView(initialDir, isRefresh = true)
                 } else {
-                    openOrFallbackFolderPicker()
+                    showExplorerPopupChooser("folder")
                 }
             }
         }
