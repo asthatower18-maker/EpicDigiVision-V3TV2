@@ -358,7 +358,7 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    override fun onKeyDown(keyCode: KeyEvent?, event: KeyEvent?): Boolean {
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             handleBackOrCloseRequest()
             return true
