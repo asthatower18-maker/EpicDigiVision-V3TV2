@@ -8,7 +8,6 @@ import android.net.Uri
 import android.os.Bundle
 import android.print.PrintAttributes
 import android.print.PrintManager
-import android.util.Base64
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
@@ -105,7 +104,7 @@ class MainActivity : AppCompatActivity() {
             val folderName = rootDoc?.name ?: "Android Folder"
             val filesArray = JSONArray()
             if (rootDoc != null) {
-                collectFilesRecursively(rootDoc, "", filesArray)
+                collectFileMetadataRecursively(rootDoc, "", filesArray)
             }
             val jsonPayload = filesArray.toString()
             val safeName = JSONObject.quote(folderName)
@@ -136,11 +135,14 @@ class MainActivity : AppCompatActivity() {
         }
         setContentView(webView)
 
+        @Suppress("DEPRECATION")
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             allowFileAccess = true
             allowContentAccess = true
+            allowFileAccessFromFileURLs = true
+            allowUniversalAccessFromFileURLs = true
             useWideViewPort = true
             loadWithOverviewMode = false
             textZoom = 100
@@ -222,7 +224,7 @@ class MainActivity : AppCompatActivity() {
         webView.requestFocus()
     }
 
-    private fun collectFilesRecursively(
+    private fun collectFileMetadataRecursively(
         directory: DocumentFile,
         currentPath: String,
         outArray: JSONArray
@@ -232,7 +234,7 @@ class MainActivity : AppCompatActivity() {
             val relativePath = if (currentPath.isEmpty()) entryName else "$currentPath/$entryName"
 
             if (entry.isDirectory) {
-                collectFilesRecursively(entry, relativePath, outArray)
+                collectFileMetadataRecursively(entry, relativePath, outArray)
             } else if (entry.isFile) {
                 val lower = entryName.lowercase()
                 if (!lower.endsWith(".plt") &&
@@ -243,19 +245,12 @@ class MainActivity : AppCompatActivity() {
                     return@forEach
                 }
 
-                val bytes = try {
-                    contentResolver.openInputStream(entry.uri)?.use { it.readBytes() }
-                } catch (_: Exception) {
-                    null
+                val fileObj = JSONObject().apply {
+                    put("name", entryName)
+                    put("relativePath", relativePath)
+                    put("uri", entry.uri.toString())
                 }
-                if (bytes != null) {
-                    val fileObj = JSONObject().apply {
-                        put("name", entryName)
-                        put("relativePath", relativePath)
-                        put("data", Base64.encodeToString(bytes, Base64.NO_WRAP))
-                    }
-                    outArray.put(fileObj)
-                }
+                outArray.put(fileObj)
             }
         }
     }
@@ -292,6 +287,18 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                 }
+            }
+        }
+
+        @JavascriptInterface
+        fun readFileText(uriString: String): String {
+            return try {
+                val uri = Uri.parse(uriString)
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    stream.bufferedReader().use { it.readText() }
+                } ?: ""
+            } catch (_: Exception) {
+                ""
             }
         }
 
